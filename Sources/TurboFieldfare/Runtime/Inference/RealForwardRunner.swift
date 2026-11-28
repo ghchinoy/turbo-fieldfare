@@ -696,7 +696,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                      config: PrefillRuntimeConfig,
                                      writeFinalHead: Bool,
                                      embeddingOverride: MTLBuffer? = nil,
-                                     bidirectionalBlock: Range<Int>? = nil) async throws {
+                                     bidirectionalBlock: Range<Int>? = nil,
+                                     allowFullLayerBidirectional: Bool = false) async throws {
         guard !tokens.isEmpty else { return }
         guard kv != nil else {
             throw PrefillError.chunkedUnsupported("chunked prefill attention requires FP16 KV")
@@ -1032,9 +1033,9 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                     oTokenStrideElements: UInt32(qDim),
                     scale: 1.0,
                     bidirectionalBlockStart: UInt32(
-                        isFull ? 0 : bidirectionalBlock?.lowerBound ?? 0),
+                        (isFull && !allowFullLayerBidirectional) ? 0 : bidirectionalBlock?.lowerBound ?? 0),
                     bidirectionalBlockEnd: UInt32(
-                        isFull ? 0 : bidirectionalBlock?.upperBound ?? 0))
+                        (isFull && !allowFullLayerBidirectional) ? 0 : bidirectionalBlock?.upperBound ?? 0))
             if let kv {
                     let keyBuffer = kv.keyBuffer(layer: L, validTokenCount: startPosition + t)
                     let valueBuffer = kv.valueBuffer(layer: L, validTokenCount: startPosition + t)
@@ -1050,7 +1051,8 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
                                                   params: params,
                                                   kvRingCapacity: activeRingCapacity,
                                                   layerKind: isFull ? .full : .slidingWindow,
-                                                  path: prefillAttentionPath)
+                                                  path: prefillAttentionPath,
+                                                  allowFullLayerBidirectional: allowFullLayerBidirectional)
             } else {
                 throw PrefillError.chunkedUnsupported(
                     "chunked prefill attention requires FP16 KV")
@@ -1408,6 +1410,226 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
         kv?.advance(by: tokens.count)
         prefillChunkState.markCommitted()
+    }
+
+    public struct DiffusionTopToken: Codable, Sendable {
+        public let tokenID: Int32
+        public let logit: Float
+        public let prob: Float
+    }
+
+    public struct DiffusionSlotReadout: Codable, Sendable {
+        public let row: Int
+        public let candidateTokenIDs: [Int32]
+        public let candidateLogits: [Float]
+        public let candidateLogprobs: [Float]
+        public let candidateFullProbs: [Float]
+        public let candidateNormalizedProbs: [Float]
+        public let labelMass: Float
+        public let topTokens: [DiffusionTopToken]
+    }
+
+    public struct DiffusionCanvasReadout: Codable, Sendable {
+        public let prefillMs: Double
+        public let denoiseMs: Double
+        public let headMs: Double
+        public let promptTokens: Int
+        public let canvasTokens: Int
+        public let slots: [DiffusionSlotReadout]
+    }
+
+    /// Single-pass discrete block-diffusion structured readout:
+    /// 1) Causal chunked prefill of `promptTokens` into KV cache.
+    /// 2) One bidirectional canvas chunk of `canvasTokens` (both sliding & full layers).
+    /// 3) Multi-row LM head (`PrefillFinalRowHeadInt4`) + logit softcap (`finalLogitSoftcap`)
+    ///    at each requested `[MASK]` row in `canvasTokens`.
+    public func readDiffusionCanvas(promptTokens: [Int32],
+                                    canvasTokens: [Int32],
+                                    maskRows: [Int],
+                                    candidateTokenIDs: [[Int32]],
+                                    config: PrefillRuntimeConfig,
+                                    topK: Int = 8) async throws -> DiffusionCanvasReadout {
+        try finishPendingBeforeReuse()
+        reset()
+        guard !canvasTokens.isEmpty else {
+            throw PrefillError.chunkedUnsupported("canvasTokens must not be empty")
+        }
+        guard canvasTokens.count <= config.chunkTokens else {
+            throw PrefillError.chunkedUnsupported(
+                "canvasTokens (\(canvasTokens.count)) exceeds chunkTokens (\(config.chunkTokens))")
+        }
+        guard maskRows.count == candidateTokenIDs.count else {
+            throw PrefillError.chunkedUnsupported("maskRows and candidateTokenIDs count mismatch")
+        }
+        guard promptTokens.count + canvasTokens.count <= maxContext else {
+            throw PrefillError.chunkedUnsupported("prompt + canvas exceeds maxContext \(maxContext)")
+        }
+
+        let vocabSize = cfg.vocabSize
+        guard let logitsBuf = ctx.device.makeBuffer(
+            length: vocabSize * MemoryLayout<Float16>.stride,
+            options: .storageModeShared
+        ) else {
+            throw ModelError.residentBufferWrapFailed
+        }
+
+        let scratch = try ensurePrefillScratch(config: config)
+
+        // 1. Causal prompt prefill
+        let t0 = DispatchTime.now().uptimeNanoseconds
+        if !promptTokens.isEmpty {
+            let promptSlice = promptTokens[...]
+            let spans = PrefillChunkPlanner.spans(tokenCount: promptTokens.count,
+                                                  startPosition: 0,
+                                                  config: config)
+            try await PrefillSpanIteration.forEachSpan(spans) { _, span in
+                let lower = promptSlice.index(promptSlice.startIndex, offsetBy: span.tokenOffset)
+                let upper = promptSlice.index(lower, offsetBy: span.tokenCount)
+                try await executePrefillChunk(
+                    tokens: promptSlice[lower..<upper],
+                    startPosition: span.startPosition,
+                    outputMode: .logits,
+                    logits: logitsBuf,
+                    scratch: scratch,
+                    config: config,
+                    writeFinalHead: false)
+            }
+        }
+        let t1 = DispatchTime.now().uptimeNanoseconds
+
+        // 2. Bidirectional canvas block (all 30 layers: sliding + full)
+        let canvasStart = promptTokens.count
+        let canvasEnd = canvasStart + canvasTokens.count
+        try await executePrefillChunk(
+            tokens: canvasTokens[...],
+            startPosition: canvasStart,
+            outputMode: .logits,
+            logits: logitsBuf,
+            scratch: scratch,
+            config: config,
+            writeFinalHead: false,
+            bidirectionalBlock: canvasStart..<canvasEnd,
+            allowFullLayerBidirectional: true)
+        let t2 = DispatchTime.now().uptimeNanoseconds
+
+        // 3. Multi-row LM head + softcap + restricted-vocab & full-vocab log-softmax
+        let D = cfg.hiddenSize
+        let eps: Float = 1e-6
+        let softcap = Float(cfg.finalLogitSoftcap)
+        let finalNorm = model.finalNorm
+        let lm = model.lmHead
+
+        var slotResults: [DiffusionSlotReadout] = []
+        slotResults.reserveCapacity(maskRows.count)
+
+        for (slotIdx, row) in maskRows.enumerated() {
+            guard row >= 0 && row < canvasTokens.count else {
+                throw PrefillError.chunkedUnsupported("maskRow \(row) out of range 0..<\(canvasTokens.count)")
+            }
+            guard let headCB = ctx.queue.makeCommandBuffer() else {
+                throw ModelError.residentBufferWrapFailed
+            }
+            headCB.label = "diffusion_head slot=\(slotIdx) row=\(row)"
+            prefillFinalRowHead.encodeLogits(commandBuffer: headCB,
+                                             hiddenBlock: scratch.hidden,
+                                             row: row,
+                                             rowStrideElements: D,
+                                             normWeight: finalNorm.buffer,
+                                             normWeightOffset: Int(finalNorm.offset),
+                                             weights: lm.buffer,
+                                             weightsOffset: Int(lm.offset),
+                                             scales: lm.buffer,
+                                             scalesOffset: Int(lm.scaleOffset),
+                                             biases: lm.buffer,
+                                             biasesOffset: Int(lm.biasOffset),
+                                             logits: logitsBuf,
+                                             d: UInt32(D),
+                                             vocab: UInt32(vocabSize),
+                                             rmsEps: eps)
+            headCB.commit()
+            try waitForCompletion(headCB)
+
+            let rawPtr = logitsBuf.contents().bindMemory(to: Float16.self, capacity: vocabSize)
+            var maxLogit: Float = -.infinity
+            var scaled = [Float](repeating: 0, count: vocabSize)
+            if softcap > 0 {
+                let invCap = 1.0 / softcap
+                for i in 0..<vocabSize {
+                    let v = softcap * tanh(Float(rawPtr[i]) * invCap)
+                    scaled[i] = v
+                    if v > maxLogit { maxLogit = v }
+                }
+            } else {
+                for i in 0..<vocabSize {
+                    let v = Float(rawPtr[i])
+                    scaled[i] = v
+                    if v > maxLogit { maxLogit = v }
+                }
+            }
+
+            var sumExp: Double = 0
+            for i in 0..<vocabSize {
+                sumExp += exp(Double(scaled[i] - maxLogit))
+            }
+            let logZ = Double(maxLogit) + log(sumExp)
+
+            let cands = candidateTokenIDs[slotIdx]
+            var candLogits: [Float] = []
+            var candLogprobs: [Float] = []
+            var candFullProbs: [Float] = []
+            var labelMassD: Double = 0
+            for tid in cands {
+                let idx = Int(tid)
+                let lg = (idx >= 0 && idx < vocabSize) ? scaled[idx] : -.infinity
+                let lp = Float(Double(lg) - logZ)
+                let p = exp(Double(lp))
+                candLogits.append(lg)
+                candLogprobs.append(lp)
+                candFullProbs.append(Float(p))
+                labelMassD += p
+            }
+            let normProbs: [Float] = candFullProbs.map {
+                labelMassD > 0 ? Float(Double($0) / labelMassD) : 0
+            }
+
+            // Top-K vocab tokens for label_mass preflight diagnostics
+            var top: [(Int32, Float)] = []
+            if topK > 0 {
+                top.reserveCapacity(topK + 1)
+                var threshold: Float = -.infinity
+                for i in 0..<vocabSize {
+                    let v = scaled[i]
+                    if top.count < topK || v > threshold {
+                        top.append((Int32(i), v))
+                        top.sort { $0.1 > $1.1 }
+                        if top.count > topK { top.removeLast() }
+                        threshold = top.last?.1 ?? -.infinity
+                    }
+                }
+            }
+            let topTokens = top.map { (tid, lg) in
+                DiffusionTopToken(tokenID: tid, logit: lg, prob: Float(exp(Double(lg) - logZ)))
+            }
+
+            slotResults.append(DiffusionSlotReadout(
+                row: row,
+                candidateTokenIDs: cands,
+                candidateLogits: candLogits,
+                candidateLogprobs: candLogprobs,
+                candidateFullProbs: candFullProbs,
+                candidateNormalizedProbs: normProbs,
+                labelMass: Float(labelMassD),
+                topTokens: topTokens))
+        }
+        let t3 = DispatchTime.now().uptimeNanoseconds
+
+        return DiffusionCanvasReadout(
+            prefillMs: Double(t1 - t0) / 1_000_000.0,
+            denoiseMs: Double(t2 - t1) / 1_000_000.0,
+            headMs: Double(t3 - t2) / 1_000_000.0,
+            promptTokens: promptTokens.count,
+            canvasTokens: canvasTokens.count,
+            slots: slotResults)
     }
 
     private func produceToken(token: Int32,

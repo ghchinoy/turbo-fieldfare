@@ -14,6 +14,7 @@ let package = Package(
         .executable(name: "TurboFieldfareMac", targets: ["TurboFieldfareMac"]),
         .executable(name: "TurboFieldfareDecodeService", targets: ["TurboFieldfareDecodeService"]),
         .executable(name: "TurboFieldfareServer", targets: ["TurboFieldfareServer"]),
+        .executable(name: "TurboFieldfareDiffusionProbe", targets: ["TurboFieldfareDiffusionProbe"]),
     ],
     dependencies: [
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
@@ -103,6 +104,11 @@ let package = Package(
             name: "TurboFieldfareServer",
             dependencies: ["TurboFieldfareServerCore"],
             path: "Sources/TurboFieldfareServer/Command"
+        ),
+        .executableTarget(
+            name: "TurboFieldfareDiffusionProbe",
+            dependencies: ["TurboFieldfare"],
+            path: "Sources/TurboFieldfareDiffusionProbe"
         ),
         .executableTarget(
             name: "TurboFieldfareMac",

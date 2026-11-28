@@ -94,12 +94,12 @@ final class PrefillAttention {
                              params: PrefillAttentionParams,
                              kvRingCapacity: UInt32 = 0,
                              layerKind: PrefillAttentionLayerKind = .full,
-                             path: RuntimePrefillAttentionPath = .causalTiled) {
+                             path: RuntimePrefillAttentionPath = .causalTiled,
+                             allowFullLayerBidirectional: Bool = false) {
         var effectiveParams = params
-        // Only sliding-window layers make an image block bidirectional;
-        // full-attention layers stay causal. Zeroed here as well as at the
-        // call site so a caller cannot widen visibility by mistake.
-        if layerKind == .full {
+        // Only sliding-window layers make an image block bidirectional by default;
+        // block-diffusion canvas chunks opt in on full-attention layers explicitly.
+        if layerKind == .full && !allowFullLayerBidirectional {
             effectiveParams.bidirectionalBlockStart = 0
             effectiveParams.bidirectionalBlockEnd = 0
         }
@@ -107,11 +107,14 @@ final class PrefillAttention {
 
         let requestsTensorOps = path == .fullTensorOps2DPreferred
             || path == .fullTensorOps2DValidityV2
-        // TensorOps starts its key loop at zero and ignores slidingWindow, so
-        // these are visibility guards rather than shape optimizations.
+        let hasBidirectionalBlock =
+            effectiveParams.bidirectionalBlockStart < effectiveParams.bidirectionalBlockEnd
+        // TensorOps starts its key loop at zero and ignores slidingWindow and
+        // bidirectional blocks, so these are visibility guards rather than shape optimizations.
         let windowNeverClips = effectiveParams.slidingWindow == 0
             || effectiveParams.slidingWindow >= effectiveParams.kvValidCount
         let tensorOpsShape = requestsTensorOps
+            && !hasBidirectionalBlock
             && layerKind == .full
             && kvRingCapacity == 0
             && windowNeverClips
