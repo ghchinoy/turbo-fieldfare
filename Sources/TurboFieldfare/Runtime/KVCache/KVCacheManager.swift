@@ -231,12 +231,29 @@ public final class KVCacheManager {
         return slack
     }
 
+    /// Reports whether rewinding to `newPosition` preserves every visible KV slot.
+    /// Before any SWA ring buffer wraps (`highWaterPosition <= minSWACapacity`),
+    /// physical slots `[0, newPosition)` have never been overwritten regardless of
+    /// `highWaterPosition - newPosition`.
+    public func canRewind(to newPosition: Int) -> Bool {
+        guard newPosition >= 0, newPosition <= position else { return false }
+        guard fp16RingEnabled else { return true }
+        var minSWACap = maxContext
+        for layer in 0..<config.numLayers where kinds[layer] == .swa {
+            minSWACap = min(minSWACap, capacityTokens[layer])
+        }
+        if highWaterPosition <= minSWACap {
+            return true
+        }
+        return highWaterPosition - newPosition <= maxRewindTokens
+    }
+
     /// Abandon the newest rows while keeping the remaining KV lineage intact.
     public func rewind(to newPosition: Int) {
         precondition(newPosition >= 0, "rewind target must be non-negative")
         precondition(newPosition <= position,
                      "rewind target \(newPosition) is beyond position \(position)")
-        precondition(highWaterPosition - newPosition <= maxRewindTokens,
+        precondition(canRewind(to: newPosition),
                      "rewind to \(newPosition) exceeds ring slack \(maxRewindTokens)")
         position = newPosition
     }

@@ -233,5 +233,28 @@ import Metal
         #expect(kv.position == 1)
     }
 
+    @Test func canRewind_allowsFullUnwrappedRewindAndEnforcesSlackAfterWrap() throws {
+        // slidingWindow=1024, chunk=256 -> SWA ring capacity = 1280, maxRewindTokens = 256.
+        let (_, kv) = try makeManager(maxContext: 4_096,
+                                      fp16RingEnabled: true,
+                                      maxPrefillChunkTokens: 256)
+        #expect(kv.capacity(layer: 0) == 1_280)
+        #expect(kv.maxRewindTokens == 256)
+
+        // Before any SWA ring wrap (highWater=900 <= 1280), rewinding deeper than 256 is safe.
+        kv.advance(by: 900)
+        #expect(kv.canRewind(to: 100))
+        #expect(kv.canRewind(to: 566))
+        kv.rewind(to: 566)
+        #expect(kv.position == 566)
+
+        // Once highWater wraps past capacity (1400 > 1280), slack limit (256) applies strictly.
+        kv.advance(by: 834)
+        #expect(kv.position == 1_400)
+        #expect(kv.highWaterPosition == 1_400)
+        #expect(kv.canRewind(to: 1_144))   // 1400 - 1144 == 256 -> safe
+        #expect(!kv.canRewind(to: 1_143))  // 1400 - 1143 == 257 -> unsafe
+    }
+
 
 }

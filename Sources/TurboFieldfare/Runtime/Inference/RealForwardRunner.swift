@@ -395,8 +395,11 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             : try NextLayerExpertPrefetcher(model: model)
     }
 
+    private var cachedDiffusionPromptTokens: [Int32] = []
+
     public func reset() {
         kv?.reset()
+        cachedDiffusionPromptTokens.removeAll(keepingCapacity: true)
         resetTransientState()
     }
 
@@ -408,14 +411,16 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             throw PrefillError.prefillCursorMismatch(
                 "rewind requires an initialized KV cache")
         }
-        guard position > 0, position <= kv.position,
-              kv.highWaterPosition - position <= kv.maxRewindTokens else {
+        guard position > 0, kv.canRewind(to: position) else {
             throw PrefillError.prefillCursorMismatch(
                 "cannot rewind KV from \(kv.position) to \(position); "
                     + "high water \(kv.highWaterPosition), "
                     + "ring slack \(kv.maxRewindTokens)")
         }
         kv.rewind(to: position)
+        if cachedDiffusionPromptTokens.count > position {
+            cachedDiffusionPromptTokens.removeLast(cachedDiffusionPromptTokens.count - position)
+        }
         resetTransientState()
     }
 
@@ -1434,23 +1439,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
         public let denoiseMs: Double
         public let headMs: Double
         public let promptTokens: Int
+        public let reusedTokens: Int
         public let canvasTokens: Int
         public let slots: [DiffusionSlotReadout]
     }
 
-    /// Single-pass discrete block-diffusion structured readout:
-    /// 1) Causal chunked prefill of `promptTokens` into KV cache.
-    /// 2) One bidirectional canvas chunk of `canvasTokens` (both sliding & full layers).
-    /// 3) Multi-row LM head (`PrefillFinalRowHeadInt4`) + logit softcap (`finalLogitSoftcap`)
+    /// Single-pass discrete block-diffusion structured readout with optional single-prefix KV cache reuse:
+    /// 1) Reuses matching prompt prefix KV slots via `kv.rewind(to:)` when safe (`reusePrefix == true`).
+    /// 2) Causal chunked prefill of the uncached suffix of `promptTokens` into KV cache.
+    /// 3) One bidirectional canvas chunk of `canvasTokens` (both sliding & full layers).
+    /// 4) Multi-row LM head (`PrefillFinalRowHeadInt4`) + logit softcap (`finalLogitSoftcap`)
     ///    at each requested `[MASK]` row in `canvasTokens`.
     public func readDiffusionCanvas(promptTokens: [Int32],
                                     canvasTokens: [Int32],
                                     maskRows: [Int],
                                     candidateTokenIDs: [[Int32]],
                                     config: PrefillRuntimeConfig,
-                                    topK: Int = 8) async throws -> DiffusionCanvasReadout {
+                                    topK: Int = 8,
+                                    reusePrefix: Bool = true) async throws -> DiffusionCanvasReadout {
         try finishPendingBeforeReuse()
-        reset()
         guard !canvasTokens.isEmpty else {
             throw PrefillError.chunkedUnsupported("canvasTokens must not be empty")
         }
@@ -1465,6 +1472,25 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             throw PrefillError.chunkedUnsupported("prompt + canvas exceeds maxContext \(maxContext)")
         }
 
+        // Determine reusable causal prompt prefix before modifying KV state.
+        var reusedTokens = 0
+        if reusePrefix, let kv, !cachedDiffusionPromptTokens.isEmpty, !promptTokens.isEmpty {
+            let maxMatch = min(cachedDiffusionPromptTokens.count, promptTokens.count)
+            var common = 0
+            while common < maxMatch && cachedDiffusionPromptTokens[common] == promptTokens[common] {
+                common += 1
+            }
+            if common > 0 && kv.canRewind(to: common) {
+                kv.rewind(to: common)
+                resetTransientState()
+                reusedTokens = common
+            } else {
+                reset()
+            }
+        } else {
+            reset()
+        }
+
         let vocabSize = cfg.vocabSize
         guard let logitsBuf = ctx.device.makeBuffer(
             length: vocabSize * MemoryLayout<Float16>.stride,
@@ -1475,24 +1501,41 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
 
         let scratch = try ensurePrefillScratch(config: config)
 
-        // 1. Causal prompt prefill
+        // 1. Causal prompt prefill (only uncached suffix starting at reusedTokens)
         let t0 = DispatchTime.now().uptimeNanoseconds
-        if !promptTokens.isEmpty {
-            let promptSlice = promptTokens[...]
-            let spans = PrefillChunkPlanner.spans(tokenCount: promptTokens.count,
-                                                  startPosition: 0,
-                                                  config: config)
-            try await PrefillSpanIteration.forEachSpan(spans) { _, span in
-                let lower = promptSlice.index(promptSlice.startIndex, offsetBy: span.tokenOffset)
-                let upper = promptSlice.index(lower, offsetBy: span.tokenCount)
+        let suffixCount = promptTokens.count - reusedTokens
+        if suffixCount > 0 {
+            // Find active SWA ring capacity so no chunk straddles a ring wrap boundary.
+            var minRingCap = 0
+            if let kv, kv.fp16RingEnabled {
+                for l in 0..<cfg.numLayers {
+                    let c = kv.ringCapacity(layer: l)
+                    if c > 0 {
+                        minRingCap = (minRingCap == 0) ? c : min(minRingCap, c)
+                    }
+                }
+            }
+            let maxChunk = max(1, min(config.chunkTokens, PrefillRuntimeConfig.maxChunkTokens))
+            var pos = reusedTokens
+            while pos < promptTokens.count {
+                var count = min(maxChunk, promptTokens.count - pos)
+                if minRingCap > 0 {
+                    let phys = pos % minRingCap
+                    let toWrap = minRingCap - phys
+                    if count > toWrap {
+                        count = toWrap
+                    }
+                }
+                let slice = promptTokens[pos..<(pos + count)]
                 try await executePrefillChunk(
-                    tokens: promptSlice[lower..<upper],
-                    startPosition: span.startPosition,
+                    tokens: slice,
+                    startPosition: pos,
                     outputMode: .logits,
                     logits: logitsBuf,
                     scratch: scratch,
                     config: config,
                     writeFinalHead: false)
+                pos += count
             }
         }
         let t1 = DispatchTime.now().uptimeNanoseconds
@@ -1510,6 +1553,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             writeFinalHead: false,
             bidirectionalBlock: canvasStart..<canvasEnd,
             allowFullLayerBidirectional: true)
+        cachedDiffusionPromptTokens = promptTokens
         let t2 = DispatchTime.now().uptimeNanoseconds
 
         // 3. Multi-row LM head + softcap + restricted-vocab & full-vocab log-softmax
@@ -1628,6 +1672,7 @@ public final class RealForwardRunner: ChunkedPrefillRunner, MultimodalPrefillRun
             denoiseMs: Double(t2 - t1) / 1_000_000.0,
             headMs: Double(t3 - t2) / 1_000_000.0,
             promptTokens: promptTokens.count,
+            reusedTokens: reusedTokens,
             canvasTokens: canvasTokens.count,
             slots: slotResults)
     }

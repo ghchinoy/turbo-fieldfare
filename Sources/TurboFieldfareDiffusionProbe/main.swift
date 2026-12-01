@@ -8,6 +8,7 @@ struct ProbeRequest: Codable {
     let mask_rows: [Int]
     let candidate_token_ids: [[Int32]]
     let top_k: Int?
+    let reuse_prefix: Bool?
 }
 
 struct ProbeResponse: Codable {
@@ -80,7 +81,8 @@ struct TurboFieldfareDiffusionProbe {
                 maskRows: req.mask_rows,
                 candidateTokenIDs: req.candidate_token_ids,
                 config: runtimeConfig.prefillConfig,
-                topK: req.top_k ?? 8)
+                topK: req.top_k ?? 8,
+                reusePrefix: req.reuse_prefix ?? true)
             let resp = ProbeResponse(id: req.id, readout: readout)
             let outData = try encoder.encode(resp)
             FileHandle.standardOutput.write(outData)
