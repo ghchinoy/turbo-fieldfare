@@ -341,6 +341,36 @@ import TurboFieldfareRepackCore
   }
 
   @MainActor
+  @Test func medgemma2InstallDescriptorMatchesPinnedAudit() {
+    let descriptor = AppModelInstallDescriptor.medgemma2
+    #expect(descriptor.displayName == "MedGemma 2 26B-A4B IT 4-bit")
+    #expect(descriptor.repoID == "nativ-community/medgemma-2-26B-A4B-it-4bit")
+    #expect(descriptor.revision == "399439b15050517423968583d61dbaed2d640a5a")
+    #expect(descriptor.sourceIndexSHA256 == "2e483aeaacb5f0062a6da90aec0cdfff5eb3cb7631dc78c0d2f2d35b1b422c53")
+    #expect(descriptor.approximateDownloadBytes == 14_620_479_420)
+    #expect(descriptor.installedBytes == 14_291_922_618)
+    #expect(descriptor.requiredFreeBytes == 15_432_773_306)
+    #expect(AppModelInstallDescriptor.supportedTextModels == [.default, .medgemma2])
+  }
+
+  @MainActor
+  @Test func medgemma2ModelAtEnvironmentOverridePathShowsLoadNotInstall() throws {
+    let directory = try makeCompleteModelInstall("medgemma2-env-override", descriptor: .medgemma2)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = AppModel(
+      environment: ["TURBO_FIELDFARE_MODEL_PATH": directory.path],
+      client: MockLifecycleInferenceClient(),
+      installer: MockModelInstallerClient())
+
+    #expect(model.modelPathText == directory.standardizedFileURL.path)
+    #expect(model.isModelInstalled)
+    #expect(model.installReadiness == .installed)
+    #expect(!model.requiresModelInstallation)
+    #expect(!model.canInstallModel)
+    #expect(model.canLoadModel)
+  }
+
+  @MainActor
   @Test func insufficientSpaceDisablesInstallAndExposesShortfall() {
     let requirement = AppModelInstallRequirement(
       probePath: "/volume",

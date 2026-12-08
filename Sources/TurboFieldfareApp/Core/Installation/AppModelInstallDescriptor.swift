@@ -43,6 +43,18 @@ public struct AppModelInstallDescriptor: Equatable, Sendable {
         rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
         reserveBytes: 1_073_741_824)
 
+    public static let medgemma2 = AppModelInstallDescriptor(
+        displayName: "MedGemma 2 26B-A4B IT 4-bit",
+        repoID: "nativ-community/medgemma-2-26B-A4B-it-4bit",
+        revision: "399439b15050517423968583d61dbaed2d640a5a",
+        sourceIndexSHA256: "2e483aeaacb5f0062a6da90aec0cdfff5eb3cb7631dc78c0d2f2d35b1b422c53",
+        approximateDownloadBytes: 14_620_479_420,
+        installedBytes: 14_291_922_618,
+        rangeStagingBytes: UInt64(RemoteChunkPolicy.defaultBytes),
+        reserveBytes: 1_073_741_824)
+
+    public static let supportedTextModels: [AppModelInstallDescriptor] = [.default, .medgemma2]
+
     public static let visionCompanion = AppModelInstallDescriptor(
         displayName: "Gemma 4 Image Support",
         repoID: "mlx-community/gemma-4-26b-a4b-it-4bit",

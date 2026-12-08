@@ -161,4 +161,98 @@ struct RepackCLITests {
         #expect(result.stderr.contains("no resumable install state exists"))
     }
 
+    @Test func helpDocumentsModelPresetsAndMedGemma2Notice() throws {
+        let result = try run(["--help"])
+
+        #expect(result.status == 0)
+        #expect(result.stdout.contains("--model <gemma4|medgemma2>"))
+        #expect(result.stdout.contains("medgemma2"))
+        #expect(result.stdout.contains("text-only"))
+        #expect(result.stdout.contains("HAI-DEF"))
+    }
+
+    @Test func unknownOrMissingModelPresetFailsCleanly() throws {
+        let output = temporaryOutput("bad-model")
+        defer { clean(output) }
+
+        let unknown = try run(["--model", "not-a-model", "--output", output])
+        #expect(unknown.status == 2)
+        #expect(unknown.stderr.contains("unknown model 'not-a-model'"))
+        #expect(unknown.stderr.contains("gemma4"))
+        #expect(unknown.stderr.contains("medgemma2"))
+
+        let missingValue = try run(["--output", output, "--model"])
+        #expect(missingValue.status == 2)
+        #expect(missingValue.stderr.contains("missing value for --model"))
+    }
+
+    @Test func medgemma2RejectsVisionOutputAndAllVisionModes() throws {
+        let visionOutput = temporaryOutput("medgemma2-vision")
+            .replacingOccurrences(of: ".gturbo", with: ".vision.gturbo")
+        defer { clean(visionOutput) }
+
+        let invocations: [[String]] = [
+            [
+                "--model", "medgemma2",
+                "--vision-output", visionOutput,
+                "--text-model", "/tmp/medgemma2.gturbo",
+            ],
+            [
+                "--model", "medgemma2",
+                "--verify-vision-install",
+                "--vision-output", visionOutput,
+                "--text-model", "/tmp/medgemma2.gturbo",
+            ],
+            [
+                "--model", "medgemma2",
+                "--activate-vision-install",
+                "--vision-output", visionOutput,
+                "--text-model", "/tmp/medgemma2.gturbo",
+            ],
+            [
+                "--model", "medgemma2",
+                "--remove-vision-install",
+                "--vision-output", visionOutput,
+            ],
+            [
+                "--model", "medgemma2",
+                "--discard-partial",
+                "--vision-output", visionOutput,
+            ],
+        ]
+
+        for args in invocations {
+            let result = try run(args)
+            #expect(result.status == 2, "expected fail-closed exit 2 for \(args)")
+            #expect(
+                result.stderr.contains(
+                    "vision companion packs are not yet supported for medgemma2"),
+                "unexpected stderr for \(args): \(result.stderr)")
+        }
+    }
+
+    @Test func medgemma2TextResumeParsesAndFailsBeforeNetworkWithoutState() throws {
+        let output = temporaryOutput("medgemma2-missing-resume")
+        defer { clean(output) }
+        let result = try run([
+            "--model", "medgemma2",
+            "--output", output,
+            "--resume",
+        ])
+
+        #expect(result.status == 1)
+        #expect(result.stderr.contains("no resumable install state exists"))
+    }
+
+    @Test func verifyInstallRejectsModelFlag() throws {
+        let result = try run([
+            "--verify-install",
+            "--input-gturbo", "/tmp/missing.gturbo",
+            "--model", "medgemma2",
+        ])
+
+        #expect(result.status == 2)
+        #expect(result.stderr.contains("verification accepts only --input-gturbo"))
+    }
+
 }

@@ -112,4 +112,36 @@ import Testing
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path) }
         #expect(throws: (any Error).self) { try AppModelLocation.validate(candidate, intent: .download) }
     }
+
+    @MainActor @Test func existingSelectionAcceptsCompletedMedGemma2Install() throws {
+        let fixture = try makeCompleteModelInstall("medgemma2-existing", descriptor: .medgemma2)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("medgemma2-existing-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("medgemma2.gturbo", isDirectory: true)
+        try FileManager.default.moveItem(at: fixture, to: directory)
+        let receiptURL = directory.appendingPathComponent("verified-install.json")
+        var receipt = try #require(
+            JSONSerialization.jsonObject(with: Data(contentsOf: receiptURL)) as? [String: Any])
+        receipt["modelDirectoryPath"] = directory.standardizedFileURL.path
+        try JSONSerialization.data(withJSONObject: receipt, options: [.sortedKeys])
+            .write(to: receiptURL)
+
+        try AppModelLocation.validate(directory, intent: .existing)
+
+        let review = try ExistingModelSelection.inspect(directory)
+        #expect(review.candidates.count == 1)
+        #expect(review.candidates[0].canSelect)
+        #expect(review.candidates[0].textStatus == .complete)
+        #expect(review.candidates[0].visionStatus == .missing)
+
+        do {
+            try AppModelLocation.validate(root, intent: .existing)
+            Issue.record("Parent selection must require choosing the medgemma2.gturbo folder")
+        } catch {
+            #expect(String(describing: error).contains("Choose the medgemma2.gturbo folder inside this folder"))
+        }
+    }
 }

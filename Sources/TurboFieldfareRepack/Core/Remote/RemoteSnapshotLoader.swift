@@ -39,7 +39,8 @@ enum RemoteSnapshotLoader {
                                         audit: audit)
 
         let metadata = try IndexLoader.load(snapshotDir: metadataDirectory)
-        if requireKnownSource && SourceFingerprint.modelID(forIndexSha256: metadata.indexSha256Hex) == nil {
+        if requireKnownSource,
+           SourceFingerprint.modelID(forIndexSha256: metadata.indexSha256Hex) != remote.repoID {
             throw RepackError.sourceFingerprintRejected(path: metadata.indexPath,
                                                         sha256: metadata.indexSha256Hex)
         }

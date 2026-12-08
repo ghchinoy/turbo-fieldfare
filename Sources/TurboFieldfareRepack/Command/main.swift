@@ -3,7 +3,7 @@ import TurboFieldfareRepackCore
 
 private let usage = """
 Usage:
-  TurboFieldfareRepack --output <model.gturbo> [--overwrite] [--resume]
+  TurboFieldfareRepack [--model <gemma4|medgemma2>] --output <model.gturbo> [--overwrite] [--resume]
   TurboFieldfareRepack --discard-partial --output <model.gturbo>
   TurboFieldfareRepack --verify-install --input-gturbo <model.gturbo>
   TurboFieldfareRepack --vision-output <model.vision.gturbo>
@@ -20,17 +20,25 @@ Usage:
                        --vision-output <model.vision.gturbo>
   TurboFieldfareRepack --help
 
-The installer streams the supported Gemma 4 checkpoint from Hugging Face and
-repackages it without materializing the source checkpoint on disk. Set HF_TOKEN
-only if Hugging Face requests authentication. A cancelled or interrupted
-download can be continued with --resume or removed with --discard-partial.
+The installer streams a supported checkpoint (default: gemma4) from Hugging Face
+and repackages it without materializing the source checkpoint on disk. Set
+HF_TOKEN only if Hugging Face requests authentication. A cancelled or
+interrupted download can be continued with --resume or removed with
+--discard-partial.
 
-The optional image companion pack installs beside an existing text model and
-is bound to it. Without the pack the text runtime is unchanged; image input is
-simply unavailable.
+Model presets:
+  gemma4     Gemma 4 26B-A4B IT 4-bit (default; optional vision companion supported)
+  medgemma2  MedGemma 2 26B-A4B IT 4-bit (text-only in this build; governed by
+             Google's HAI-DEF non-diagnostic Terms of Use)
+
+The optional image companion pack installs beside an existing Gemma 4 text model
+and is bound to it. Without the pack the text runtime is unchanged; image input
+is simply unavailable.
 """
 
 private struct Arguments {
+    var model: SupportedModelPreset = .gemma4
+    var modelWasSpecified = false
     var output: String?
     var overwrite = false
     var resume = false
@@ -84,6 +92,17 @@ private struct Arguments {
                 }
                 parsed.textModel = values[index + 1]
                 index += 2
+            case "--model":
+                guard index + 1 < values.count else {
+                    throw ParseError.missingValue(flag)
+                }
+                let rawValue = values[index + 1]
+                guard let preset = SupportedModelPreset(rawValue: rawValue) else {
+                    throw ParseError.invalidModel(rawValue)
+                }
+                parsed.model = preset
+                parsed.modelWasSpecified = true
+                index += 2
             case "--output", "--input-gturbo":
                 guard index + 1 < values.count else {
                     throw ParseError.missingValue(flag)
@@ -102,6 +121,13 @@ private struct Arguments {
         let visionModes = [parsed.verifyVisionInstall,
                            parsed.activateVisionInstall,
                            parsed.removeVisionInstall].filter { $0 }.count
+        let descriptor = SupportedModelSource.descriptor(for: parsed.model)
+        if visionModes > 0 || parsed.visionOutput != nil {
+            guard descriptor.supportsVisionCompanion else {
+                throw ParseError.invalidMode(
+                    "vision companion packs are not yet supported for \(parsed.model.rawValue)")
+            }
+        }
         guard visionModes <= 1 else {
             throw ParseError.invalidMode("vision install modes are mutually exclusive")
         }
@@ -164,7 +190,8 @@ private struct Arguments {
             guard parsed.inputGTurbo != nil else {
                 throw ParseError.missingRequired("--input-gturbo")
             }
-            guard parsed.output == nil, !parsed.overwrite, !parsed.resume else {
+            guard parsed.output == nil, !parsed.overwrite, !parsed.resume,
+                  !parsed.modelWasSpecified else {
                 throw ParseError.invalidMode("verification accepts only --input-gturbo")
             }
         } else {
@@ -184,6 +211,7 @@ private enum ParseError: Error, CustomStringConvertible {
     case unknown(String)
     case missingValue(String)
     case missingRequired(String)
+    case invalidModel(String)
     case invalidMode(String)
 
     var description: String {
@@ -192,6 +220,9 @@ private enum ParseError: Error, CustomStringConvertible {
         case .unknown(let flag): return "unknown argument: \(flag)"
         case .missingValue(let flag): return "missing value for \(flag)"
         case .missingRequired(let flag): return "missing required argument: \(flag)"
+        case .invalidModel(let value):
+            let supported = SupportedModelPreset.allCases.map(\.rawValue).joined(separator: ", ")
+            return "unknown model '\(value)' (supported: \(supported))"
         case .invalidMode(let message): return message
         }
     }
@@ -245,13 +276,15 @@ private func runVisionInstall(_ arguments: Arguments) async -> Int32? {
         }
     }
 
+    let descriptor = SupportedModelSource.descriptor(for: arguments.model)
+
     if arguments.activateVisionInstall {
         do {
             try RemoteVisionPackInstaller.activatePrepared(
                 outputDirectory: visionOutput,
                 textModelDirectory: textModel,
-                repoID: SupportedModelSource.repoID,
-                requestedRevision: SupportedModelSource.revision)
+                repoID: descriptor.repoID,
+                requestedRevision: descriptor.revision)
             print("Activated image pack \(visionOutput)")
             return 0
         } catch {
@@ -261,8 +294,8 @@ private func runVisionInstall(_ arguments: Arguments) async -> Int32? {
     }
 
     let options = RemoteVisionPackInstallOptions(
-        repoID: SupportedModelSource.repoID,
-        revision: SupportedModelSource.revision,
+        repoID: descriptor.repoID,
+        revision: descriptor.revision,
         textModelDirectory: textModel,
         outputDirectory: visionOutput,
         token: ProcessInfo.processInfo.environment["HF_TOKEN"],
@@ -322,7 +355,8 @@ private func run(_ values: [String]) async -> Int32 {
     }
 
     guard let output = arguments.output else { return 2 }
-    let options = SupportedModelSource.installOptions(
+    let descriptor = SupportedModelSource.descriptor(for: arguments.model)
+    let options = descriptor.installOptions(
         outputDirectory: URL(fileURLWithPath: output),
         overwrite: arguments.overwrite,
         token: ProcessInfo.processInfo.environment["HF_TOKEN"],
@@ -331,7 +365,7 @@ private func run(_ values: [String]) async -> Int32 {
         let progress = InstallProgressReporter()
         let result = try await RemoteStreamingRepacker(options: options).run(
             progress: { progress($0) })
-        print("Installed \(SupportedModelSource.displayName)")
+        print("Installed \(descriptor.displayName)")
         print("Source revision: \(result.resolvedCommit)")
         print("Model: \(result.outputDir)")
         return 0

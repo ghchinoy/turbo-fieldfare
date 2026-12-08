@@ -83,4 +83,53 @@ import Testing
             return
         }
     }
+
+    @Test func medgemma2MatchesSupportedTextModelsButStillFailsStrictDefaultProbe() throws {
+        let medgemmaURL = try makeCompleteModelInstall("medgemma2-probe", descriptor: .medgemma2)
+        let gemma4URL = try makeCompleteModelInstall("gemma4-probe", descriptor: .default)
+        defer {
+            try? FileManager.default.removeItem(at: medgemmaURL)
+            try? FileManager.default.removeItem(at: gemma4URL)
+        }
+
+        #expect(
+            AppModelInstallationProbe.status(
+                at: medgemmaURL,
+                matchingAny: AppModelInstallDescriptor.supportedTextModels) == .complete)
+        #expect(AppModelInstallationProbe.matchedDescriptor(at: medgemmaURL) == .medgemma2)
+        #expect(AppModelInstallationProbe.status(at: medgemmaURL, descriptor: .medgemma2) == .complete)
+        #expect(AppModelInstallationProbe.matchedDescriptor(at: gemma4URL) == .default)
+        #expect(
+            AppModelInstallationProbe.status(at: medgemmaURL)
+                == .partial("installed checkpoint does not match Gemma 4 26B-A4B IT 4-bit"))
+
+        let missingURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("turbofieldfare-missing-any-\(UUID().uuidString).gturbo")
+        #expect(
+            AppModelInstallationProbe.status(
+                at: missingURL,
+                matchingAny: AppModelInstallDescriptor.supportedTextModels) == .missing)
+        #expect(AppModelInstallationProbe.matchedDescriptor(at: missingURL) == nil)
+
+        let unknownDescriptor = AppModelInstallDescriptor(
+            displayName: "Unknown Model",
+            repoID: "example/unknown",
+            revision: "rev",
+            sourceIndexSHA256: String(repeating: "e", count: 64),
+            approximateDownloadBytes: 1,
+            installedBytes: 1,
+            rangeStagingBytes: 1,
+            reserveBytes: 1)
+        let unknownURL = try makeCompleteModelInstall("unknown-probe", descriptor: unknownDescriptor)
+        defer { try? FileManager.default.removeItem(at: unknownURL) }
+        guard case .partial(let reason) = AppModelInstallationProbe.status(
+            at: unknownURL,
+            matchingAny: AppModelInstallDescriptor.supportedTextModels) else {
+            Issue.record("expected unrecognized checkpoint to be partial")
+            return
+        }
+        #expect(reason.contains("Gemma 4 26B-A4B IT 4-bit"))
+        #expect(reason.contains("MedGemma 2 26B-A4B IT 4-bit"))
+        #expect(AppModelInstallationProbe.matchedDescriptor(at: unknownURL) == nil)
+    }
 }

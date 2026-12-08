@@ -37,7 +37,9 @@ struct AppDataBootstrap {
                 let candidates = Array(Set([legacyModel.standardizedFileURL,
                     root.appendingPathComponent("gemma4.gturbo").standardizedFileURL]))
                 let installed = try candidates.filter { candidate in
-                    if AppModelInstallationProbe.status(at: candidate) == .complete { return true }
+                    if AppModelInstallationProbe.status(
+                        at: candidate,
+                        matchingAny: AppModelInstallDescriptor.supportedTextModels) == .complete { return true }
                     return try RemoteStreamingRepacker.inspectPersistentInstall(
                         outputDirectory: candidate.path,
                         repoID: AppModelInstallDescriptor.default.repoID,

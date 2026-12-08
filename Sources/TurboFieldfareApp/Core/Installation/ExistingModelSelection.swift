@@ -69,9 +69,12 @@ public enum ExistingModelSelection {
 
     public static func candidate(at textURL: URL) throws -> ExistingModelCandidate {
         let textURL = AppModelLocation.canonicalURL(textURL)
-        return ExistingModelCandidate(textURL: textURL,
-                                      textStatus: AppModelInstallationProbe.status(at: textURL),
-                                      visionURL: try VisionPackLocation.companionURL(forTextModel: textURL),
-                                      visionStatus: AppVisionPackInstallationProbe.status(at: textURL))
+        return ExistingModelCandidate(
+            textURL: textURL,
+            textStatus: AppModelInstallationProbe.status(
+                at: textURL,
+                matchingAny: AppModelInstallDescriptor.supportedTextModels),
+            visionURL: try VisionPackLocation.companionURL(forTextModel: textURL),
+            visionStatus: AppVisionPackInstallationProbe.status(at: textURL))
     }
 }

@@ -310,7 +310,9 @@ public final class AppModel {
         self.isSidebarVisible = settings.sidebarVisible
         self.isInspectorVisible = settings.inspectorVisible
         self.loadModelOnLaunch = settings.loadModelOnLaunch
-        self.installationStatus = AppModelInstallationProbe.status(at: directory)
+        self.installationStatus = AppModelInstallationProbe.status(
+            at: directory,
+            matchingAny: Self.recognizedTextDescriptors(for: installer.descriptor))
         self.visionInstallationStatus = AppVisionPackInstallationProbe.status(at: directory)
         self.client = client
         self.installer = installer
@@ -444,6 +446,19 @@ public final class AppModel {
     public var requiresModelInstallation: Bool { !isModelInstalled }
 
     public var installDescriptor: AppModelInstallDescriptor { installer.descriptor }
+
+    nonisolated static func recognizedTextDescriptors(
+        for installerDescriptor: AppModelInstallDescriptor
+    ) -> [AppModelInstallDescriptor] {
+        if AppModelInstallDescriptor.supportedTextModels.contains(installerDescriptor) {
+            return AppModelInstallDescriptor.supportedTextModels
+        }
+        return [installerDescriptor]
+    }
+
+    var recognizedTextDescriptors: [AppModelInstallDescriptor] {
+        Self.recognizedTextDescriptors(for: installer.descriptor)
+    }
 
     public var installRequirement: AppModelInstallRequirement? {
         installReadiness.requirement
@@ -988,7 +1003,9 @@ public final class AppModel {
         error = nil
         phase = .idle
         modelLocationDiagnostic = nil
-        installationStatus = AppModelInstallationProbe.status(at: directory)
+        installationStatus = AppModelInstallationProbe.status(
+            at: directory,
+            matchingAny: recognizedTextDescriptors)
         visionInstallationStatus = AppVisionPackInstallationProbe.status(at: directory)
         refreshInstallReadiness()
         refreshVisionInstallReadiness()
@@ -1814,7 +1831,7 @@ public final class AppModel {
     private func refreshInstallReadiness(at outputDirectory: URL) {
         installationStatus = AppModelInstallationProbe.status(
             at: outputDirectory,
-            descriptor: installer.descriptor)
+            matchingAny: recognizedTextDescriptors)
         do {
             modelStorageMetrics = FileManager.default.fileExists(atPath: outputDirectory.path)
                 ? try AppModelStorageMetrics.measure(at: outputDirectory) : nil

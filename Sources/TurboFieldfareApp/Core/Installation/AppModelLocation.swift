@@ -74,13 +74,23 @@ enum AppModelLocation {
         switch intent {
         case .existing:
             guard candidate.pathExtension == "gturbo" else {
-                let child = candidate.appendingPathComponent("gemma4.gturbo", isDirectory: true)
-                if AppModelInstallationProbe.status(at: child) == .complete {
+                let gemmaChild = candidate.appendingPathComponent("gemma4.gturbo", isDirectory: true)
+                if AppModelInstallationProbe.status(
+                    at: gemmaChild,
+                    matchingAny: AppModelInstallDescriptor.supportedTextModels) == .complete {
                     throw LocationError("Choose the gemma4.gturbo folder inside this folder. The vision pack is found beside it automatically.")
+                }
+                let medGemmaChild = candidate.appendingPathComponent("medgemma2.gturbo", isDirectory: true)
+                if AppModelInstallationProbe.status(
+                    at: medGemmaChild,
+                    matchingAny: AppModelInstallDescriptor.supportedTextModels) == .complete {
+                    throw LocationError("Choose the medgemma2.gturbo folder inside this folder.")
                 }
                 throw LocationError("Choose a completed text model folder ending in .gturbo (for example, gemma4.gturbo). Select the model folder itself, not its parent or the vision pack.")
             }
-            switch AppModelInstallationProbe.status(at: candidate) {
+            switch AppModelInstallationProbe.status(
+                at: candidate,
+                matchingAny: AppModelInstallDescriptor.supportedTextModels) {
             case .complete: break
             case .missing: throw LocationError("The selected directory has no completed manifest.json.")
             case .partial(let reason): throw LocationError("The selected installation is incompatible or incomplete: \(reason)")
